@@ -1,11 +1,8 @@
 import { prisma } from "../config/prisma";
-import { Prisma } from "../generated/prisma/client";
+import { MailboxStatus, Prisma } from "../generated/prisma/client";
 
 class MailboxRepository {
-  static create(
-    data: Prisma.MailboxCreateInput,
-    select?: Prisma.MailboxSelect,
-  ) {
+  static create(data: Prisma.MailboxCreateInput, select?: Prisma.MailboxSelect) {
     return prisma.mailbox.create({
       data,
       select,
@@ -38,11 +35,7 @@ class MailboxRepository {
     });
   }
 
-  static findByIdAndOwnerId(
-    id: string,
-    owner_id: string,
-    select?: Prisma.MailboxSelect,
-  ) {
+  static findByIdAndOwnerId(id: string, owner_id: string, select?: Prisma.MailboxSelect) {
     return prisma.mailbox.findFirst({
       where: {
         id,
@@ -52,11 +45,7 @@ class MailboxRepository {
     });
   }
 
-  static findByIdAndPrefix(
-    id: string,
-    prefix: string,
-    select?: Prisma.MailboxSelect,
-  ) {
+  static findByIdAndPrefix(id: string, prefix: string, select?: Prisma.MailboxSelect) {
     return prisma.mailbox.findFirst({
       where: {
         id,
@@ -66,10 +55,7 @@ class MailboxRepository {
     });
   }
 
-  static findMany(
-    where: Prisma.MailboxWhereInput = {},
-    select?: Prisma.MailboxSelect,
-  ) {
+  static findMany(where: Prisma.MailboxWhereInput = {}, select?: Prisma.MailboxSelect) {
     return prisma.mailbox.findMany({
       where,
       select,
@@ -88,11 +74,7 @@ class MailboxRepository {
       select: { id: true },
     });
   }
-  static update(
-    id: string,
-    data: Prisma.MailboxUpdateInput,
-    select?: Prisma.MailboxSelect,
-  ) {
+  static update(id: string, data: Prisma.MailboxUpdateInput, select?: Prisma.MailboxSelect) {
     return prisma.mailbox.update({
       where: { id },
       data,
@@ -103,6 +85,21 @@ class MailboxRepository {
   static deleteManyByMailboxId(mailbox_id: string) {
     return prisma.emailMessage.deleteMany({
       where: { mailbox_id },
+    });
+  }
+  static claimPublicAndWipe(id: string, userId: string, select?: Prisma.MailboxSelect) {
+    return prisma.$transaction(async (tx) => {
+      // Only succeeds if the mailbox is still PUBLIC at write time
+      const { count } = await tx.mailbox.updateMany({
+        where: { id, status: MailboxStatus.PUBLIC },
+        data: { status: MailboxStatus.PRIVATE, owner_id: userId },
+      });
+      if (count === 0) return null; // someone else claimed it first
+
+      // Old guest messages are removed together with the ownership change
+      await tx.emailMessage.deleteMany({ where: { mailbox_id: id } });
+
+      return tx.mailbox.findUnique({ where: { id }, select });
     });
   }
 }

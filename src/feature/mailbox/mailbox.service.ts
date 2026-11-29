@@ -27,90 +27,53 @@ class MailboxService {
   // User, existing PUBLIC → wipe messages, claim it, PRIVATE
   // User, existing PRIVATE → rejected
   static async createMailbox(data: CreateMailboxInput, meta: { ip: string; userAgent: string; deviceInfo?: object }, user?: User) {
-    const { address } = data; // rename from `address` — this is just the username part, not the full email
-    const fullAddress = `${address}${this.DOMAIN_ADDRESS}`;
+    const prefix = data.address.trim().toLowerCase();
+    const fullAddress = `${prefix}${this.DOMAIN_ADDRESS}`;
 
-    const existing = await MailboxRepository.findByPrefix(address);
+    const existing = await MailboxRepository.findByPrefix(prefix);
 
     // ---------- Guest ----------
     if (!user) {
-      if (!existing) {
-        const mailbox = await MailboxRepository.create({
-          prefix: address,
-          address: fullAddress,
-          status: MailboxStatus.PUBLIC,
-        });
-        await AuditLogService.log({
-          mailboxId: mailbox.id,
-          action: AuditAction.MAILBOX_CREATED,
-          ...meta,
-        });
-        return mailbox;
-      }
+      if (!existing) return this.createNew(prefix, fullAddress, MailboxStatus.PUBLIC, meta);
 
       if (existing.status === MailboxStatus.PUBLIC) {
-        await AuditLogService.log({
-          mailboxId: existing.id,
-          action: AuditAction.MAILBOX_ACCESSED,
-          ...meta,
-        });
+        await AuditLogService.log({ mailboxId: existing.id, action: AuditAction.MAILBOX_ACCESSED, ...meta });
         return existing;
       }
 
-      throw ApiError.conflict("This name is already taken");
+      // PRIVATE + guest -> deny (and record it)
+      // await AuditLogService.log({ mailboxId: existing.id, action: AuditAction.MAILBOX_ACCESS_DENIED, ...meta });
+      throw ApiError.conflict("This name is already taken", "NAME_TAKEN", [{ field: "address", message: "This name is already taken", code: "NAME_TAKEN" }]);
     }
 
     // ---------- Logged-in user ----------
-    const ownsOne = await MailboxRepository.existsByOwnerId(user.id);
-    // check for user already have or not
-    if (ownsOne) {
+    // Owner re-opening their own mailbox
+    if (existing?.owner_id === user.id) {
+      await AuditLogService.log({ mailboxId: existing.id, action: AuditAction.MAILBOX_ACCESSED, userId: user.id, ...meta });
+      return existing;
+    }
+
+    if (await MailboxRepository.existsByOwnerId(user.id)) {
       throw ApiError.conflict("You already have a mailbox. Delete or release it before creating another.", "MAILBOX_ALREADY_EXISTS", [
-        {
-          field: "address",
-          message: "You already have a mailbox. Delete or release it before creating another.",
-          code: "MAILBOX_ALREADY_EXISTS",
-        },
+        { field: "address", message: "You already have a mailbox. Delete or release it before creating another.", code: "MAILBOX_ALREADY_EXISTS" },
       ]);
     }
-    // if email not exist
-    if (!existing) {
-      const mailbox = await MailboxRepository.create({
-        prefix: address,
-        address: fullAddress,
-        status: MailboxStatus.PRIVATE,
-        user: { connect: { id: user.id } },
-      });
-      await AuditLogService.log({
-        mailboxId: mailbox.id,
-        action: AuditAction.MAILBOX_CREATED,
-        userId: user.id,
-        ...meta,
-      });
-      return mailbox;
-    }
-    // if exist then check status
+
+    if (!existing) return this.createNew(prefix, fullAddress, MailboxStatus.PRIVATE, meta, user);
+
     if (existing.status === MailboxStatus.PRIVATE) {
-      throw ApiError.conflict("This name is already taken", "NAME_TAKEN", [
-        {
-          field: "address",
-          message: "This name is already taken",
-          code: "NAME_TAKEN",
-        },
-      ]);
+      throw ApiError.conflict("This name is already taken", "NAME_TAKEN", [{ field: "address", message: "This name is already taken", code: "NAME_TAKEN" }]);
     }
 
-    // existing.status === "PUBLIC" → implicit claim
-    await EmailMessageRepository.deleteManyByMailboxId(existing.id);
-    // TODO: also purge this mailbox's attachments from Cloudinary — DB cascade won't touch them
+    // PUBLIC -> claim atomically (only succeeds if it is still PUBLIC)
+    // PUBLIC -> claim atomically
+    const claimed = await MailboxRepository.claimPublicAndWipe(existing.id, user.id, this.MailboxFields);
+    if (!claimed) {
+      throw ApiError.conflict("This name is already taken", "NAME_TAKEN", [{ field: "address", message: "This name is already taken", code: "NAME_TAKEN" }]);
+    }
 
-    const claimed = await MailboxRepository.update(
-      existing.id,
-      {
-        status: MailboxStatus.PRIVATE,
-        user: { connect: { id: user.id } },
-      },
-      this.MailboxFields,
-    );
+    // TODO: purge attachments from Cloudinary (DB cascade won't touch them)
+
     await AuditLogService.log({
       mailboxId: claimed.id,
       action: AuditAction.MAILBOX_CLAIMED,
@@ -118,6 +81,27 @@ class MailboxService {
       ...meta,
     });
     return claimed;
+  }
+
+  private static async createNew(prefix: string, address: string, status: MailboxStatus, meta: { ip: string; userAgent: string; deviceInfo?: object }, user?: User) {
+    try {
+      const mailbox = await MailboxRepository.create({
+        prefix,
+        address,
+        status,
+        ...(user && { user: { connect: { id: user.id } } }),
+      });
+      await AuditLogService.log({
+        mailboxId: mailbox.id,
+        action: AuditAction.MAILBOX_CREATED,
+        ...(user && { userId: user.id }),
+        ...meta,
+      });
+      return mailbox;
+    } catch (e: any) {
+      if (e.code === "P2002") throw ApiError.conflict("This name is already taken", "NAME_TAKEN");
+      throw e;
+    }
   }
   static async getMailbox(id: string) {
     const find_mailbox = await MailboxRepository.findById(id, this.MailboxFields);
